@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
-import type { Request, Response } from "express";
-import createHttpError from "http-errors";
+import { Elysia } from "elysia";
+import type { Context } from "elysia";
 
 import type {
   CsrfRequestMethod,
@@ -16,6 +16,18 @@ import type {
 
 export * from "./types";
 
+export class CsrfError extends Error {
+  statusCode: number;
+  code: string;
+
+  constructor(statusCode: number, message: string, code: string) {
+    super(message);
+    this.name = "CsrfError";
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
 export function doubleCsrf({
   getSecret,
   getSessionIdentifier,
@@ -26,7 +38,7 @@ export function doubleCsrf({
   size = 32,
   hmacAlgorithm = "sha256",
   ignoredMethods = ["GET", "HEAD", "OPTIONS"],
-  getCsrfTokenFromRequest = (req) => req.headers["x-csrf-token"],
+  getCsrfTokenFromRequest = (c) => c.headers["x-csrf-token"] || c.request.headers.get("x-csrf-token"),
   errorConfig: { statusCode = 403, message = "invalid csrf token", code = "EBADCSRFTOKEN" } = {},
   skipCsrfProtection,
 }: DoubleCsrfConfigOptions): DoubleCsrfUtilities {
@@ -39,24 +51,22 @@ export function doubleCsrf({
     ...remainingCookieOptions,
   };
 
-  const requiresCsrfProtection = (req: Request) => {
-    const shouldSkip = typeof skipCsrfProtection === "function" && skipCsrfProtection(req);
+  const requiresCsrfProtection = (c: Context) => {
+    const shouldSkip = typeof skipCsrfProtection === "function" && skipCsrfProtection(c);
     // Explicitly check the return type is boolean so we don't accidentally skip protection for other truthy values
-    return !(ignoredMethodsSet.has(req.method as CsrfRequestMethod) || (typeof shouldSkip === "boolean" && shouldSkip));
+    return !(ignoredMethodsSet.has(c.request.method as CsrfRequestMethod) || (typeof shouldSkip === "boolean" && shouldSkip));
   };
 
-  const invalidCsrfTokenError = createHttpError(statusCode, message, {
-    code: code,
-  });
+  const invalidCsrfTokenError = new CsrfError(statusCode, message, code);
 
-  const constructMessage = (req: Request, randomValue: string) => {
-    const uniqueIdentifier = getSessionIdentifier(req);
+  const constructMessage = (c: Context, randomValue: string) => {
+    const uniqueIdentifier = getSessionIdentifier(c);
     const messageValues = [uniqueIdentifier.length, uniqueIdentifier, randomValue.length, randomValue];
     return messageValues.join(messageDelimiter);
   };
 
-  const getPossibleSecrets = (req: Request) => {
-    const getSecretResult = getSecret(req);
+  const getPossibleSecrets = (c: Context) => {
+    const getSecretResult = getSecret(c);
     return Array.isArray(getSecretResult) ? getSecretResult : [getSecretResult];
   };
 
@@ -65,19 +75,21 @@ export function doubleCsrf({
   };
 
   const generateCsrfTokenInternal = (
-    req: Request,
+    c: Context,
     { overwrite, validateOnReuse }: Omit<GenerateCsrfTokenConfig, "cookieOptions">,
   ) => {
-    const possibleSecrets = getPossibleSecrets(req);
+    const possibleSecrets = getPossibleSecrets(c);
+    const cookieObj = c.cookie[cookieName];
+
     // If cookie is not present, this is a new user (no existing csrfToken)
-    // If ovewrite is true, always generate a new token.
+    // If overwrite is true, always generate a new token.
     // If the existing token is valid, return it
     // If the existing token is not valid and validateOnReuse is true, throw an error
     // If the existing token is not valid and validateOnReuse is false, silently ignore, return new valid token
-    if (cookieName in req.cookies && !overwrite) {
+    if (cookieObj && cookieObj.value !== undefined && !overwrite) {
       // If the current token is valid, reuse it
-      if (validateCsrfTokenCookie(req, possibleSecrets)) {
-        return getCsrfTokenFromCookie(req);
+      if (validateCsrfTokenCookie(c, possibleSecrets)) {
+        return getCsrfTokenFromCookie(c);
       }
 
       // If the current token is invalid and validateOnReuse is true, throw here
@@ -89,7 +101,7 @@ export function doubleCsrf({
     // the 'newest' or preferred secret is the first one in the array
     const secret = possibleSecrets[0];
     const randomValue = randomBytes(size).toString("hex");
-    const message = constructMessage(req, randomValue);
+    const message = constructMessage(c, randomValue);
     const hmac = generateHmac(secret, message);
     const csrfToken = `${hmac}${csrfTokenDelimiter}${randomValue}`;
 
@@ -101,30 +113,33 @@ export function doubleCsrf({
   // The value returned from this should ONLY be sent to the client via a response payload.
   // Do NOT send the csrfToken as a cookie, embed it in your HTML response, or as JSON.
   const generateCsrfToken: CsrfTokenGenerator = (
-    req: Request,
-    res: Response,
+    c: Context,
     { cookieOptions = defaultCookieOptions, overwrite = false, validateOnReuse = false } = {},
   ) => {
-    const csrfToken = generateCsrfTokenInternal(req, {
+    const csrfToken = generateCsrfTokenInternal(c, {
       overwrite,
       validateOnReuse,
     });
-    res.cookie(cookieName, csrfToken, {
+    c.cookie[cookieName].set({
+      value: csrfToken,
       ...defaultCookieOptions,
       ...cookieOptions,
     });
     return csrfToken;
   };
 
-  const getCsrfTokenFromCookie = (req: Request) => req.cookies[cookieName] ?? "";
+  const getCsrfTokenFromCookie = (c: Context) => {
+    const cookieVal = c.cookie[cookieName]?.value;
+    return typeof cookieVal === "string" ? cookieVal : "";
+  };
 
   const validateHmac = ({
     expectedHmac,
-    req,
+    c,
     randomValue,
     possibleSecrets,
-  }: { expectedHmac: string; possibleSecrets: Array<string>; randomValue: string; req: Request }) => {
-    const message = constructMessage(req, randomValue);
+  }: { expectedHmac: string; possibleSecrets: Array<string>; randomValue: string; c: Context }) => {
+    const message = constructMessage(c, randomValue);
     for (const secret of possibleSecrets) {
       const hmacForSecret = generateHmac(secret, message);
       if (expectedHmac === hmacForSecret) return true;
@@ -133,8 +148,8 @@ export function doubleCsrf({
     return false;
   };
 
-  const validateCsrfTokenCookie = (req: Request, possibleSecrets: Array<string>) => {
-    const csrfTokenFromCookie = getCsrfTokenFromCookie(req);
+  const validateCsrfTokenCookie = (c: Context, possibleSecrets: Array<string>) => {
+    const csrfTokenFromCookie = getCsrfTokenFromCookie(c);
     const [expectedHmac, randomValue] = csrfTokenFromCookie.split(csrfTokenDelimiter);
 
     if (
@@ -146,13 +161,13 @@ export function doubleCsrf({
       return false;
     }
 
-    return validateHmac({ expectedHmac, possibleSecrets, randomValue, req });
+    return validateHmac({ expectedHmac, possibleSecrets, randomValue, c });
   };
 
   // given an array of secrets, checks whether at least one of the secrets constructs a matching hmac
-  const validateCsrfToken: CsrfTokenValidator = (req, possibleSecrets) => {
-    const csrfTokenFromCookie = getCsrfTokenFromCookie(req);
-    const csrfTokenFromRequest = getCsrfTokenFromRequest(req);
+  const validateCsrfToken: CsrfTokenValidator = (c, possibleSecrets) => {
+    const csrfTokenFromCookie = getCsrfTokenFromCookie(c);
+    const csrfTokenFromRequest = getCsrfTokenFromRequest(c);
 
     if (typeof csrfTokenFromCookie !== "string" || typeof csrfTokenFromRequest !== "string") return false;
 
@@ -166,24 +181,25 @@ export function doubleCsrf({
     // The reason it's safe for us to only validate the hmac and random value from the cookie here
     // is because we've already checked above whether the token in the cookie and the token provided
     // by the request are the same.
-    return validateHmac({ expectedHmac: receivedHmac, req, possibleSecrets, randomValue });
+    return validateHmac({ expectedHmac: receivedHmac, c, possibleSecrets, randomValue });
   };
 
-  const validateRequest: CsrfRequestValidator = (req) => {
-    const possibleSecrets = getPossibleSecrets(req);
-    return validateCsrfToken(req, possibleSecrets);
+  const validateRequest: CsrfRequestValidator = (c) => {
+    const possibleSecrets = getPossibleSecrets(c);
+    return validateCsrfToken(c, possibleSecrets);
   };
 
-  const doubleCsrfProtection: DoubleCsrfProtection = (req, res, next) => {
-    req.csrfToken = (options?: GenerateCsrfTokenOptions) => generateCsrfToken(req, res, options);
-    if (!requiresCsrfProtection(req)) {
-      next();
-    } else if (validateRequest(req)) {
-      next();
-    } else {
-      next(invalidCsrfTokenError);
-    }
-  };
+  const doubleCsrfProtection: DoubleCsrfProtection = new Elysia({ name: "elysia-double-csrf" })
+    .derive((c) => ({
+      csrfToken: (options?: GenerateCsrfTokenOptions) => generateCsrfToken(c, options),
+    }))
+    .onBeforeHandle((c) => {
+      if (requiresCsrfProtection(c)) {
+        if (!validateRequest(c)) {
+          throw invalidCsrfTokenError;
+        }
+      }
+    });
 
   return {
     invalidCsrfTokenError,

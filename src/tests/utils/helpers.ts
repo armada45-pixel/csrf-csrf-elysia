@@ -1,4 +1,5 @@
-import type { Request, Response } from "express";
+import type { Context } from "elysia";
+import { serialize as serializeCookie } from "cookie";
 import { HEADER_KEY } from "./constants";
 
 const SECRET_1 = "secrets must be unique and must not";
@@ -22,59 +23,47 @@ export const { getSingleSecret, getMultipleSecrets, switchSecret } = (() => {
 })();
 
 /**
- * Parses the response 'Set-Cookie' header.
- * @param res The response object
- * @returns The set-cookie header string and the cookie value containing both the csrf token and its hash
+ * Parses the mock Elysia cookie.
+ * @param c The mock Context
+ * @param cookieName The name of the cookie
+ * @returns The set-cookie header string and the cookie value
  */
-export const getCookieValueFromResponse = (res: Response) => {
-  const setCookie = res.getHeader("set-cookie") as string | string[];
-  const setCookieString: string = Array.isArray(setCookie) ? setCookie[0] : setCookie;
-  const cookieValue = setCookieString.substring(setCookieString.indexOf("=") + 1, setCookieString.indexOf(";"));
+export const getCookieValueFromResponse = (c: any, cookieName: string) => {
+  const cookieObj = c.cookie[cookieName];
+  const setCookieString = serializeCookie(cookieName, cookieObj.value || "", cookieObj.options || {});
 
   return {
     setCookie: setCookieString,
-    cookieValue,
+    cookieValue: cookieObj.value || "",
   };
 };
 
-// Returns the cookie value from the request, accommodate signed and unsigned.
-export const getCookieFromRequest = (cookieName: string, req: Request) => req.cookies[cookieName];
+// Returns the cookie value from the request/context
+export const getCookieFromRequest = (cookieName: string, c: any) => c.cookie[cookieName]?.value ?? "";
 
-// as of now, we only have one cookie, so we can just return the first one
-export const getCookieFromResponse = (res: Response) => {
-  const setCookie = res.getHeader("set-cookie") as string | string[];
-  const setCookieString: string = Array.isArray(setCookie) ? setCookie[0] : setCookie;
-  const cookieValue = setCookieString.substring(setCookieString.indexOf("=") + 1, setCookieString.indexOf(";"));
-
-  return cookieValue;
+// Returns the cookie value
+export const getCookieFromResponse = (c: any, cookieName: string) => {
+  return c.cookie[cookieName]?.value ?? "";
 };
 
 /**
- * Given a request object, it will attach to it the CSRF header and cookie values from a given response object.
- * @param mockRequest The mock request object
- * @param mockResponse The mock response object
+ * Given a context object, it will attach the CSRF header and cookie values.
+ * @param c The Context object
  * @param bodyResponseToken The CSRF token from the response body
  * @param cookieName The name of the CSRF cookie
  * @param headerKey The name of the CSRF header
- * @returns The request object with the CSRF header and cookie values attached
  */
 export const attachResponseValuesToRequest = ({
-  request,
-  response,
+  requestContext,
   bodyResponseToken,
   cookieName = "__Host-psifi.x-csrf-token",
   headerKey = HEADER_KEY,
 }: {
-  request: Request;
-  response: Response;
+  requestContext: any;
   bodyResponseToken: string;
   cookieName?: string;
   headerKey?: string;
 }) => {
-  const { cookieValue } = getCookieValueFromResponse(response);
-
-  request.cookies[cookieName] = decodeURIComponent(cookieValue);
-  request.headers.cookie = `${cookieName}=${cookieValue};`;
-
-  request.headers[headerKey] = bodyResponseToken;
+  requestContext.headers[headerKey] = bodyResponseToken;
+  requestContext.request.headers.set(headerKey, bodyResponseToken);
 };

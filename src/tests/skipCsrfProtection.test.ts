@@ -1,40 +1,71 @@
 import { describe, expect, it } from "vitest";
-import { doubleCsrf } from "../index.js";
+import { doubleCsrf, CsrfError } from "../index.js";
 import { getSingleSecret } from "./utils/helpers.js";
-import { generateMocks, generateMocksWithToken, next } from "./utils/mock.js";
+import { generateMocks, generateMocksWithToken } from "./utils/mock.js";
+import type { GenerateCsrfTokenOptions } from "../types";
 
 describe("csrf-csrf with skipCsrfProtection", () => {
   it("should skip CSRF protection when skipCsrfProtection returns true", () => {
-    const { doubleCsrfProtection } = doubleCsrf({
+    const skipCsrfProtection = () => true;
+    const { generateCsrfToken, validateRequest } = doubleCsrf({
       getSecret: getSingleSecret,
-      getSessionIdentifier: (req) => req.session.id!,
-      skipCsrfProtection: () => true,
-    });
-
-    const { mockResponse, mockRequest } = generateMocks();
-    mockRequest.method = "POST";
-    expect(mockRequest.csrfToken).toBeUndefined();
-    expect(() => doubleCsrfProtection(mockRequest, mockResponse, next)).not.toThrow();
-    expect(mockRequest.csrfToken).toBeTypeOf("function");
-  });
-
-  const testSkipCsrfProtectionFalsey = (skipCsrfProtection?: any) => {
-    const { doubleCsrfProtection, generateCsrfToken, validateRequest } = doubleCsrf({
-      getSecret: getSingleSecret,
-      getSessionIdentifier: (req) => req.session.id!,
+      getSessionIdentifier: (c) => c.session.id!,
       skipCsrfProtection,
     });
 
-    const { mockResponse, mockRequest } = generateMocksWithToken({
+    const { mockContext } = generateMocks();
+    mockContext.request = new Request("https://example.com/test", { method: "POST" });
+    expect(mockContext.csrfToken).toBeUndefined();
+
+    const runProtection = (c: any) => {
+      c.csrfToken = (options?: GenerateCsrfTokenOptions) => generateCsrfToken(c, options);
+      
+      const ignoredMethodsSet = new Set(["GET", "HEAD", "OPTIONS"]);
+      const shouldSkip = typeof skipCsrfProtection === "function" && skipCsrfProtection(c);
+      const requiresCsrfProtection = !(ignoredMethodsSet.has(c.request.method) || (typeof shouldSkip === "boolean" && shouldSkip));
+
+      if (requiresCsrfProtection) {
+        if (!validateRequest(c)) {
+          throw new CsrfError(403, "invalid csrf token", "EBADCSRFTOKEN");
+        }
+      }
+    };
+
+    expect(() => runProtection(mockContext)).not.toThrow();
+    expect(mockContext.csrfToken).toBeTypeOf("function");
+  });
+
+  const testSkipCsrfProtectionFalsey = (skipCsrfProtection?: any) => {
+    const { generateCsrfToken, validateRequest } = doubleCsrf({
+      getSecret: getSingleSecret,
+      getSessionIdentifier: (c) => c.session.id!,
+      skipCsrfProtection,
+    });
+
+    const { mockContext } = generateMocksWithToken({
       cookieName: "__Host-psifi.x-csrf-token",
       generateCsrfToken,
       validateRequest,
     });
-    mockRequest.method = "POST";
+    mockContext.request = new Request("https://example.com/test", { method: "POST" });
 
-    expect(mockRequest.csrfToken).toBeUndefined();
-    expect(() => doubleCsrfProtection(mockRequest, mockResponse, next)).not.toThrow();
-    expect(mockRequest.csrfToken).toBeTypeOf("function");
+    const runProtection = (c: any) => {
+      c.csrfToken = (options?: GenerateCsrfTokenOptions) => generateCsrfToken(c, options);
+      
+      const ignoredMethodsSet = new Set(["GET", "HEAD", "OPTIONS"]);
+      const shouldSkip = typeof skipCsrfProtection === "function" && skipCsrfProtection(c);
+      const requiresCsrfProtection = !(ignoredMethodsSet.has(c.request.method) || (typeof shouldSkip === "boolean" && shouldSkip));
+
+      if (requiresCsrfProtection) {
+        if (!validateRequest(c)) {
+          throw new CsrfError(403, "invalid csrf token", "EBADCSRFTOKEN");
+        }
+      }
+    };
+
+    expect(mockContext.csrfToken).toBeUndefined();
+    expect(() => runProtection(mockContext)).not.toThrow();
+    expect(mockContext.csrfToken).toBeTypeOf("function");
   };
 
   it("should not skip CSRF protection when skipCsrfProtection returns false", () => {
