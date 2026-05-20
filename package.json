@@ -36,15 +36,15 @@
   "repository": "https://github.com/Psifi-Solutions/csrf-csrf",
   "keywords": ["csrf", "middleware", "express", "tokens"],
   "devDependencies": {
-    "@biomejs/biome": "1.9.4",
-    "@types/node": "^18.15.8",
-    "@vitest/coverage-istanbul": "3.1.2",
-    "commit-and-tag-version": "12.5.0",
-    "cookie": "^1.0.2",
+    "@biomejs/biome": "2.4.15",
+    "@types/node": "^25.9.1",
+    "@vitest/coverage-istanbul": "4.1.7",
+    "commit-and-tag-version": "12.7.3",
+    "cookie": "^1.1.1",
     "elysia": "^1.4.28",
-    "tsup": "^8.4.0",
-    "typescript": "^5.3.3",
-    "vitest": "3.1.2"
+    "tsup": "^8.5.1",
+    "typescript": "^6.0.3",
+    "vitest": "4.1.7"
   },
   "peerDependencies": {
     "elysia": ">=1.0.0"

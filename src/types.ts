@@ -23,7 +23,7 @@ export type DoubleCsrfConfigOptions = Partial<DoubleCsrfConfig> & {
   getSessionIdentifier: (c: Context) => string;
 };
 
-export type DoubleCsrfProtection = Elysia;
+export type DoubleCsrfProtection = Elysia<any, any, any, any, any, any, any>;
 export type CsrfRequestMethod = "GET" | "HEAD" | "PATCH" | "PUT" | "POST" | "DELETE" | "CONNECT" | "OPTIONS" | "TRACE";
 export type CsrfIgnoredRequestMethods = Array<CsrfRequestMethod>;
 export type CsrfRequestValidator = (c: Context) => boolean;

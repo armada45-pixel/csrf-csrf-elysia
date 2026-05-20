@@ -31,10 +31,11 @@ export const { getSingleSecret, getMultipleSecrets, switchSecret } = (() => {
 export const getCookieValueFromResponse = (c: any, cookieName: string) => {
   const cookieObj = c.cookie[cookieName];
   const setCookieString = serializeCookie(cookieName, cookieObj.value || "", cookieObj.options || {});
+  const cookieValue = setCookieString.substring(setCookieString.indexOf("=") + 1, setCookieString.indexOf(";"));
 
   return {
     setCookie: setCookieString,
-    cookieValue: cookieObj.value || "",
+    cookieValue,
   };
 };
 
@@ -43,7 +44,8 @@ export const getCookieFromRequest = (cookieName: string, c: any) => c.cookie[coo
 
 // Returns the cookie value
 export const getCookieFromResponse = (c: any, cookieName: string) => {
-  return c.cookie[cookieName]?.value ?? "";
+  const { cookieValue } = getCookieValueFromResponse(c, cookieName);
+  return cookieValue;
 };
 
 /**

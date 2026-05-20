@@ -295,7 +295,7 @@ export const createTestSuite: CreateTestsuite = (name, doubleCsrfOptions) => {
               throw invalidCsrfTokenError;
             }
           }
-        }).to.throw(invalidCsrfTokenError.message);
+        }).toThrow(invalidCsrfTokenError.message);
       };
 
       const assertProtectionToNotThrow = (c: any) => {
@@ -306,33 +306,21 @@ export const createTestSuite: CreateTestsuite = (name, doubleCsrfOptions) => {
               throw invalidCsrfTokenError;
             }
           }
-        }).to.not.throw();
+        }).not.toThrow();
       };
 
       it("should allow requests with an ignored method", () => {
         const { mockContext } = generateMocks();
         mockContext.request = new Request("https://example.com/test", { method: "GET" });
-        expect(() => {
-          mockContext.csrfToken = (options?: GenerateCsrfTokenOptions) => generateCsrfToken(mockContext, options);
-          if (requiresCsrfProtection(mockContext)) {
-            if (!validateRequest(mockContext)) {
-              throw invalidCsrfTokenError;
-            }
-          }
-        }).to.not.throw();
+        assertProtectionToNotThrow(mockContext);
 
         // Show an invalid case
-        const { mockContext: mockContextWithToken } = generateMocksWithToken({
-          cookieName,
-          generateCsrfToken,
-          validateRequest,
-        });
-        mockContextWithToken.request = new Request("https://example.com/test", { method: "POST" });
-        assertProtectionToThrow(mockContextWithToken);
+        mockContext.request = new Request("https://example.com/test", { method: "POST" });
+        assertProtectionToThrow(mockContext);
 
         // Works as get
-        mockContextWithToken.request = new Request("https://example.com/test", { method: "GET" });
-        assertProtectionToNotThrow(mockContextWithToken);
+        mockContext.request = new Request("https://example.com/test", { method: "GET" });
+        assertProtectionToNotThrow(mockContext);
       });
 
       it("should allow a valid request", () => {
