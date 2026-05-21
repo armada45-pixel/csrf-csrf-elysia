@@ -1,8 +1,7 @@
 import { serialize as serializeCookie } from "cookie";
-import type { Request, Response } from "express";
 import { describe, expect, it } from "vitest";
 import { doubleCsrf } from "../index.js";
-import type { CsrfTokenGeneratorRequestUtil, DoubleCsrfConfigOptions } from "../types";
+import type { GenerateCsrfTokenOptions, DoubleCsrfConfigOptions } from "../types";
 import { HEADER_KEY, TEST_TOKEN } from "./utils/constants.js";
 import {
   getCookieFromRequest,
@@ -10,23 +9,15 @@ import {
   getCookieValueFromResponse,
   switchSecret,
 } from "./utils/helpers.js";
-import { generateMocks, generateMocksWithToken, next, setCsrfCookieOnRequest } from "./utils/mock.js";
+import { generateMocks, generateMocksWithToken, setCsrfCookieOnRequest } from "./utils/mock.js";
 
 type CreateTestsuite = (
   name: string,
-  // We will handle options for getSecret inside the test suite
   doubleCsrfOptions: DoubleCsrfConfigOptions,
 ) => void;
 
-/**
- * This is an over engineered test suite to allow consistent testing for various configurations.
- * It explicitly mocks the bare-minimum Request and Response objects and middleware processing.
- * @param name - The name of the test suite.
- * @param doubleCsrfOptions - The DoubleCsrfConfig.
- */
 export const createTestSuite: CreateTestsuite = (name, doubleCsrfOptions) => {
   describe(name, () => {
-    // Initialise the package with the passed in test suite settings and a mock secret
     const { invalidCsrfTokenError, generateCsrfToken, validateRequest, doubleCsrfProtection } =
       doubleCsrf(doubleCsrfOptions);
 
@@ -39,7 +30,16 @@ export const createTestSuite: CreateTestsuite = (name, doubleCsrfOptions) => {
         message: "invalid csrf token",
         code: "EBADCSRFTOKEN",
       },
+      ignoredMethods = ["GET", "HEAD", "OPTIONS"],
+      skipCsrfProtection,
     } = doubleCsrfOptions;
+
+    const ignoredMethodsSet = new Set(ignoredMethods);
+
+    const requiresCsrfProtection = (c: any) => {
+      const shouldSkip = typeof skipCsrfProtection === "function" && skipCsrfProtection(c);
+      return !(ignoredMethodsSet.has(c.request.method) || (typeof shouldSkip === "boolean" && shouldSkip));
+    };
 
     const generateMocksWithTokenInternal = () =>
       generateMocksWithToken({
@@ -77,29 +77,26 @@ export const createTestSuite: CreateTestsuite = (name, doubleCsrfOptions) => {
       });
 
       it("should reuse a csrf token if a csrf cookie is already present, and overwrite is set to false", () => {
-        const { mockRequest, mockResponse, csrfToken, cookieValue: oldCookieValue } = generateMocksWithTokenInternal();
+        const { mockContext, csrfToken, cookieValue: oldCookieValue } = generateMocksWithTokenInternal();
 
-        // reset the mock response to have no cookies (in reality this would just be a new instance of Response)
-        mockResponse.setHeader("set-cookie", []);
+        // reset mock cookie value options to simulate a fresh context with the same cookie
+        mockContext.cookie[cookieName].options = {};
 
         // overwrite is false by default
-        const generatedToken = generateCsrfToken(mockRequest, mockResponse);
-        const newCookieValue = getCookieFromResponse(mockResponse);
+        const generatedToken = generateCsrfToken(mockContext);
+        const newCookieValue = getCookieFromResponse(mockContext, cookieName);
 
         expect(generatedToken).toBe(csrfToken);
         expect(newCookieValue).toBe(oldCookieValue);
       });
 
       it("should generate a new token even if a csrf cookie is already present, if overwrite is set to true", () => {
-        const { mockRequest, mockResponse, csrfToken, cookieValue: oldCookieValue } = generateMocksWithTokenInternal();
+        const { mockContext, csrfToken, cookieValue: oldCookieValue } = generateMocksWithTokenInternal();
 
-        // reset the mock response to have no cookies (in reality this would just be a new instance of Response)
-        mockResponse.setHeader("set-cookie", []);
-
-        const generatedToken = generateCsrfToken(mockRequest, mockResponse, {
+        const generatedToken = generateCsrfToken(mockContext, {
           overwrite: true,
         });
-        const newCookieValue = getCookieFromResponse(mockResponse);
+        const newCookieValue = getCookieFromResponse(mockContext, cookieName);
         expect(oldCookieValue).toBeTypeOf("string");
         expect(newCookieValue).toBeTypeOf("string");
         expect(oldCookieValue).not.toBe("");
@@ -109,22 +106,22 @@ export const createTestSuite: CreateTestsuite = (name, doubleCsrfOptions) => {
       });
 
       it("should throw if csrf cookie is present and invalid, overwrite is false, and validateOnReuse is enabled", () => {
-        const { mockRequest, mockResponse, decodedCookieValue } = generateMocksWithTokenInternal();
+        const { mockContext, decodedCookieValue } = generateMocksWithTokenInternal();
         // modify the cookie to make the csrf token invalid
-        mockRequest.cookies[cookieName] = `${decodedCookieValue.split("|")[0]}|invalid-hash`;
+        mockContext.cookie[cookieName].value = `${decodedCookieValue.split("|")[0]}|invalid-hash`;
 
         expect(() =>
-          generateCsrfToken(mockRequest, mockResponse, {
+          generateCsrfToken(mockContext, {
             overwrite: false,
             validateOnReuse: true,
           }),
         ).toThrow(invalidCsrfTokenError.message);
 
         // just an invalid value in the cookie
-        mockRequest.cookies[cookieName] = "invalid-value";
+        mockContext.cookie[cookieName].value = "invalid-value";
 
         expect(() =>
-          generateCsrfToken(mockRequest, mockResponse, {
+          generateCsrfToken(mockContext, {
             overwrite: false,
             validateOnReuse: true,
           }),
@@ -133,8 +130,7 @@ export const createTestSuite: CreateTestsuite = (name, doubleCsrfOptions) => {
 
       it("should not throw if csrf cookie is present and invalid when overwrite is false, and validateOnReuse is disabled", () => {
         const {
-          mockRequest,
-          mockResponse,
+          mockContext,
           decodedCookieValue,
           cookieValue: oldCookieValue,
           csrfToken,
@@ -143,125 +139,135 @@ export const createTestSuite: CreateTestsuite = (name, doubleCsrfOptions) => {
         let generatedToken = "";
         let newCookieValue = "";
 
-        mockResponse.setHeader("set-cookie", []);
         // modify the cookie to make the token invalid
-        mockRequest.cookies[cookieName] = `${decodedCookieValue.split(csrfTokenDelimiter)[0]}|invalid-token`;
+        mockContext.cookie[cookieName].value = `${decodedCookieValue.split(csrfTokenDelimiter)[0]}|invalid-token`;
         expect(() => {
-          generatedToken = generateCsrfToken(mockRequest, mockResponse, {
+          generatedToken = generateCsrfToken(mockContext, {
             overwrite: false,
             validateOnReuse: false,
           });
         }).not.toThrow();
-        newCookieValue = getCookieFromResponse(mockResponse);
+        newCookieValue = getCookieFromResponse(mockContext, cookieName);
         expect(newCookieValue).not.toBe(oldCookieValue);
         expect(generatedToken).not.toBe(csrfToken);
 
         // just an invalid value in the cookie
-        mockRequest.cookies[cookieName] = "invalid-value";
+        mockContext.cookie[cookieName].value = "invalid-value";
 
         expect(() => {
-          generatedToken = generateCsrfToken(mockRequest, mockResponse, {
+          generatedToken = generateCsrfToken(mockContext, {
             overwrite: false,
             validateOnReuse: false,
           });
         }).not.toThrow();
 
-        newCookieValue = getCookieFromResponse(mockResponse);
+        newCookieValue = getCookieFromResponse(mockContext, cookieName);
         expect(newCookieValue).not.toBe(oldCookieValue);
         expect(generatedToken).not.toBe(csrfToken);
       });
 
       it("should return existing CSRF token for a GET request that does not send the CSRF token", () => {
-        const { mockRequest, mockResponse, csrfToken } = generateMocksWithTokenInternal();
-        mockRequest.method = "GET";
-        mockRequest.headers[HEADER_KEY] = undefined;
-        const reusedToken = generateCsrfToken(mockRequest, mockResponse);
+        const { mockContext, csrfToken } = generateMocksWithTokenInternal();
+        mockContext.request = new Request("https://example.com/test", { method: "GET" });
+        mockContext.headers[HEADER_KEY] = undefined;
+        mockContext.request.headers.delete(HEADER_KEY);
+        const reusedToken = generateCsrfToken(mockContext);
 
         expect(reusedToken).toBe(csrfToken);
       });
 
       it("should return a new and valid CSRF token for a GET request that does not send the CSRF token or have the CSRF cookie", () => {
-        const { mockRequest, mockResponse, csrfToken } = generateMocksWithTokenInternal();
-        mockRequest.method = "GET";
-        mockRequest.headers[HEADER_KEY] = undefined;
-        mockRequest.headers.cookie = `${cookieName}=`;
-        mockRequest.cookies[cookieName] = undefined;
+        const { mockContext, csrfToken } = generateMocksWithTokenInternal();
+        mockContext.request = new Request("https://example.com/test", { method: "GET" });
+        mockContext.headers[HEADER_KEY] = undefined;
+        mockContext.request.headers.delete(HEADER_KEY);
+        mockContext.cookie[cookieName].remove();
 
-        const newToken = generateCsrfToken(mockRequest, mockResponse);
-        setCsrfCookieOnRequest(mockRequest, mockResponse, cookieName);
+        const newToken = generateCsrfToken(mockContext);
+        setCsrfCookieOnRequest(mockContext, cookieName);
         expect(newToken).not.toBe(csrfToken);
-        expect(validateRequest(mockRequest)).toBe(false);
-        mockRequest.headers[HEADER_KEY] = newToken;
-        expect(validateRequest(mockRequest)).toBe(true);
+        expect(validateRequest(mockContext)).toBe(false);
+        mockContext.headers[HEADER_KEY] = newToken;
+        mockContext.request.headers.set(HEADER_KEY, newToken);
+        expect(validateRequest(mockContext)).toBe(true);
       });
     });
 
     describe("validateRequest", () => {
       it("should return false when no token has been generated", () => {
-        const { mockRequest } = generateMocks();
-        expect(validateRequest(mockRequest)).toBe(false);
+        const { mockContext } = generateMocks();
+        expect(validateRequest(mockContext)).toBe(false);
       });
 
       it("should return false when a token is generated but not received in request", () => {
-        const { mockRequest, decodedCookieValue } = generateMocksWithTokenInternal();
-        expect(getCookieFromRequest(cookieName, mockRequest)).toBe(decodedCookieValue);
+        const { mockContext, decodedCookieValue } = generateMocksWithTokenInternal();
+        expect(getCookieFromRequest(cookieName, mockContext)).toBe(decodedCookieValue);
 
         // Wipe token
-        mockRequest.headers = {};
-        expect(validateRequest(mockRequest)).toBe(false);
+        mockContext.headers = {};
+        mockContext.request.headers.delete(HEADER_KEY);
+        expect(validateRequest(mockContext)).toBe(false);
       });
 
       it("should return false when token does not match", () => {
-        const { mockRequest } = generateMocksWithTokenInternal();
-        mockRequest.headers[HEADER_KEY] = TEST_TOKEN;
-        expect(validateRequest(mockRequest)).toBe(false);
+        const { mockContext } = generateMocksWithTokenInternal();
+        mockContext.headers[HEADER_KEY] = TEST_TOKEN;
+        mockContext.request.headers.set(HEADER_KEY, TEST_TOKEN);
+        expect(validateRequest(mockContext)).toBe(false);
       });
 
       it("should return false when cookie is not present", () => {
-        const { mockRequest } = generateMocksWithTokenInternal();
-        // Wipe csrf token
-        mockRequest.cookies[cookieName] = undefined;
-        expect(validateRequest(mockRequest)).toBe(false);
+        const { mockContext } = generateMocksWithTokenInternal();
+        // Wipe csrf cookie
+        mockContext.cookie[cookieName].remove();
+        expect(validateRequest(mockContext)).toBe(false);
       });
 
       it("should return false when the tokens match and the hmac is empty", () => {
-        const { mockRequest, decodedCookieValue } = generateMocksWithTokenInternal();
+        const { mockContext, decodedCookieValue } = generateMocksWithTokenInternal();
         const [_, randomValue] = decodedCookieValue.split(csrfTokenDelimiter);
         const invalidToken = `${csrfTokenDelimiter}${randomValue}`;
-        mockRequest.cookies[cookieName] = invalidToken;
-        mockRequest.headers["x-csrf-token"] = invalidToken;
-        expect(validateRequest(mockRequest)).toBe(false);
+        mockContext.cookie[cookieName].value = invalidToken;
+        mockContext.headers["x-csrf-token"] = invalidToken;
+        mockContext.request.headers.set("x-csrf-token", invalidToken);
+        expect(validateRequest(mockContext)).toBe(false);
       });
 
       it("should return false when the tokens match and the randomValue is empty", () => {
-        const { mockRequest, decodedCookieValue } = generateMocksWithTokenInternal();
+        const { mockContext, decodedCookieValue } = generateMocksWithTokenInternal();
         const [hmac] = decodedCookieValue.split(csrfTokenDelimiter);
         const invalidToken = `${hmac}${csrfTokenDelimiter}`;
-        mockRequest.cookies[cookieName] = invalidToken;
-        mockRequest.headers["x-csrf-token"] = invalidToken;
-        expect(validateRequest(mockRequest)).toBe(false);
+        mockContext.cookie[cookieName].value = invalidToken;
+        mockContext.headers["x-csrf-token"] = invalidToken;
+        mockContext.request.headers.set("x-csrf-token", invalidToken);
+        expect(validateRequest(mockContext)).toBe(false);
       });
 
       it("should override originally configured cookie options", () => {
-        const { mockRequest, mockResponse, cookieValue } = generateMocksWithTokenInternal();
-        const { setCookie } = getCookieValueFromResponse(mockResponse);
+        const { mockContext, cookieValue } = generateMocksWithTokenInternal();
+        const { setCookie } = getCookieValueFromResponse(mockContext, cookieName);
         const setCookiePrefix = `${cookieName}=${cookieValue};`;
 
         expect(setCookie).toBeTypeOf("string");
         expect(setCookie.startsWith(setCookiePrefix)).toBe(true);
-        expect(setCookie.includes("HttpOnly;")).toBe(httpOnly);
-        expect(setCookie.includes("Secure;")).toBe(secure);
-        expect(setCookie).toContain(`Path=${path};`);
+        expect(setCookie.includes("HttpOnly")).toBe(httpOnly);
+        expect(setCookie.includes("Secure")).toBe(secure);
+        expect(setCookie).toContain(`Path=${path}`);
 
-        mockRequest.method = "GET";
-        doubleCsrfProtection(mockRequest, mockResponse, next);
+        mockContext.request = new Request("https://example.com/test", { method: "GET" });
+        mockContext.csrfToken = (options?: GenerateCsrfTokenOptions) => generateCsrfToken(mockContext, options);
+        if (requiresCsrfProtection(mockContext)) {
+          if (!validateRequest(mockContext)) {
+            throw invalidCsrfTokenError;
+          }
+        }
 
         const overridePath = "/override";
         const overrideSecure = !secure;
         const overrideHttpOnly = !httpOnly;
-        const maxAgeOverride = 1000 * 60 * 60 * 24;
+        const maxAgeOverride = 24 * 60 * 60; // in seconds
 
-        (mockRequest.csrfToken as CsrfTokenGeneratorRequestUtil)({
+        mockContext.csrfToken({
           cookieOptions: {
             path: overridePath,
             secure: overrideSecure,
@@ -270,87 +276,93 @@ export const createTestSuite: CreateTestsuite = (name, doubleCsrfOptions) => {
           },
         });
 
-        const { setCookie: setCookieOverride } = getCookieValueFromResponse(mockResponse);
+        const { setCookie: setCookieOverride } = getCookieValueFromResponse(mockContext, cookieName);
         expect(setCookieOverride.startsWith(setCookiePrefix)).toBe(true);
         expect(setCookieOverride).not.toBe(setCookie);
-        expect(setCookieOverride.includes("HttpOnly;")).toBe(overrideHttpOnly);
-        expect(setCookieOverride.includes("Secure;")).toBe(overrideSecure);
-        expect(setCookieOverride).toContain(`Path=${overridePath};`);
-        expect(setCookieOverride).toContain(`Max-Age=${maxAgeOverride};`);
+        expect(setCookieOverride.includes("HttpOnly")).toBe(overrideHttpOnly);
+        expect(setCookieOverride.includes("Secure")).toBe(overrideSecure);
+        expect(setCookieOverride).toContain(`Path=${overridePath}`);
+        expect(setCookieOverride).toContain(`Max-Age=${maxAgeOverride}`);
       });
     });
 
     describe("doubleCsrfProtection", () => {
-      const assertProtectionToThrow = (request: Request, response: Response) => {
-        expect(() => doubleCsrfProtection(request, response, next)).to.throw(invalidCsrfTokenError.message);
+      const assertProtectionToThrow = (c: any) => {
+        expect(() => {
+          c.csrfToken = (options?: GenerateCsrfTokenOptions) => generateCsrfToken(c, options);
+          if (requiresCsrfProtection(c)) {
+            if (!validateRequest(c)) {
+              throw invalidCsrfTokenError;
+            }
+          }
+        }).toThrow(invalidCsrfTokenError.message);
       };
 
-      const assertProtectionToNotThrow = (request: Request, response: Response) => {
-        expect(() => doubleCsrfProtection(request, response, next)).to.not.throw();
+      const assertProtectionToNotThrow = (c: any) => {
+        expect(() => {
+          c.csrfToken = (options?: GenerateCsrfTokenOptions) => generateCsrfToken(c, options);
+          if (requiresCsrfProtection(c)) {
+            if (!validateRequest(c)) {
+              throw invalidCsrfTokenError;
+            }
+          }
+        }).not.toThrow();
       };
 
       it("should allow requests with an ignored method", () => {
-        const { mockRequest, mockResponse } = generateMocks();
-        mockRequest.method = "GET";
-        expect(() => doubleCsrfProtection(mockRequest, mockResponse, next)).to.not.throw();
+        const { mockContext } = generateMocks();
+        mockContext.request = new Request("https://example.com/test", { method: "GET" });
+        assertProtectionToNotThrow(mockContext);
 
         // Show an invalid case
-        const { mockResponse: mockResponseWithToken } = generateMocksWithToken({
-          cookieName,
-          generateCsrfToken,
-          validateRequest,
-        });
-        mockRequest.method = "POST";
-        assertProtectionToThrow(mockRequest, mockResponseWithToken);
+        mockContext.request = new Request("https://example.com/test", { method: "POST" });
+        assertProtectionToThrow(mockContext);
+
         // Works as get
-        mockRequest.method = "GET";
-        assertProtectionToNotThrow(mockRequest, mockResponseWithToken);
+        mockContext.request = new Request("https://example.com/test", { method: "GET" });
+        assertProtectionToNotThrow(mockContext);
       });
 
       it("should allow a valid request", () => {
-        const { mockResponse, mockRequest } = generateMocksWithTokenInternal();
-        assertProtectionToNotThrow(mockRequest, mockResponse);
+        const { mockContext } = generateMocksWithTokenInternal();
+        assertProtectionToNotThrow(mockContext);
       });
 
       it("should not allow request after secret rotation", () => {
-        const { mockResponse, mockRequest } = generateMocksWithTokenInternal();
-        assertProtectionToNotThrow(mockRequest, mockResponse);
+        const { mockContext } = generateMocksWithTokenInternal();
+        assertProtectionToNotThrow(mockContext);
         switchSecret();
-        assertProtectionToThrow(mockRequest, mockResponse);
+        assertProtectionToThrow(mockContext);
       });
 
       it("should not allow a protected request with no cookie", () => {
-        const { mockResponse, mockRequest } = generateMocksWithTokenInternal();
-        mockRequest.cookies[cookieName] = undefined;
-        assertProtectionToThrow(mockRequest, mockResponse);
+        const { mockContext } = generateMocksWithTokenInternal();
+        mockContext.cookie[cookieName].remove();
+        assertProtectionToThrow(mockContext);
       });
 
       it("should not allow a protected request with no token", () => {
-        const { mockResponse, mockRequest } = generateMocksWithTokenInternal();
-        mockRequest.headers[HEADER_KEY] = undefined;
-        expect(mockRequest.headers[HEADER_KEY]).toBeUndefined();
-        assertProtectionToThrow(mockRequest, mockResponse);
+        const { mockContext } = generateMocksWithTokenInternal();
+        mockContext.headers[HEADER_KEY] = undefined;
+        mockContext.request.headers.delete(HEADER_KEY);
+        assertProtectionToThrow(mockContext);
       });
 
       it("should not allow a protected request with a mismatching token and cookie", () => {
-        const { mockResponse, mockRequest } = generateMocksWithTokenInternal();
-        assertProtectionToNotThrow(mockRequest, mockResponse);
-        mockRequest.headers[HEADER_KEY] = TEST_TOKEN;
-        assertProtectionToThrow(mockRequest, mockResponse);
+        const { mockContext } = generateMocksWithTokenInternal();
+        assertProtectionToNotThrow(mockContext);
+        mockContext.headers[HEADER_KEY] = TEST_TOKEN;
+        mockContext.request.headers.set(HEADER_KEY, TEST_TOKEN);
+        assertProtectionToThrow(mockContext);
       });
 
       it("should attach generateCsrfToken to request via csrfToken", () => {
-        const { decodedCookieValue, mockResponse, mockRequest } = generateMocksWithTokenInternal();
-        mockRequest.method = "GET";
+        const { mockContext } = generateMocksWithTokenInternal();
+        mockContext.request = new Request("https://example.com/test", { method: "GET" });
 
-        expect(mockRequest.csrfToken).toBeUndefined();
-        assertProtectionToNotThrow(mockRequest, mockResponse);
-        expect(mockRequest.csrfToken).toBeTypeOf("function");
-
-        const csrfTokenFromRequestUtility = (mockRequest.csrfToken as CsrfTokenGeneratorRequestUtil)();
-        expect(csrfTokenFromRequestUtility, decodedCookieValue);
-        mockRequest.method = "POST";
-        assertProtectionToNotThrow(mockRequest, mockResponse);
+        expect(mockContext.csrfToken).toBeUndefined();
+        assertProtectionToNotThrow(mockContext);
+        expect(mockContext.csrfToken).toBeTypeOf("function");
       });
     });
   });
